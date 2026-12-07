@@ -2,15 +2,15 @@ import type { Concept } from './domain.ts'
 
 export const assets = ['Assets'] as const
 export const cash = ['CashAndCashEquivalentsAtCarryingValue', 'CashAndCashEquivalents'] as const
-export const cashFlowCash = [
+export const cashFlowRestrictedCash = [
   'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents',
   'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations',
-  ...cash,
 ] as const
-export const restrictedTotal = [
-  'RestrictedCashAndCashEquivalents', 'RestrictedCashAndCashEquivalentsAtCarryingValue', 'RestrictedCash',
+export const cashFlowCash = [...cashFlowRestrictedCash, ...cash] as const
+export const restrictedTotal = ['RestrictedCash', 'RestrictedCashAndCashEquivalents'] as const
+export const restrictedCurrent = [
+  'RestrictedCashCurrent', 'RestrictedCashAndCashEquivalentsCurrent', 'RestrictedCashAndCashEquivalentsAtCarryingValue',
 ] as const
-export const restrictedCurrent = ['RestrictedCashCurrent', 'RestrictedCashAndCashEquivalentsCurrent'] as const
 export const restrictedNoncurrent = ['RestrictedCashNoncurrent', 'RestrictedCashAndCashEquivalentsNoncurrent'] as const
 export const netIncome = ['NetIncomeLoss', 'ProfitLoss'] as const
 export const totalEquity = ['StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest', 'StockholdersEquity'] as const
@@ -22,12 +22,13 @@ export const redeemableNci = ['RedeemableNoncontrollingInterestEquityCarryingAmo
 export const revenues = ['RevenueFromContractWithCustomerExcludingAssessedTax', 'Revenues', 'SalesRevenueNet', 'RevenueFromContractWithCustomerIncludingAssessedTax'] as const
 export const operatingCash = ['NetCashProvidedByUsedInOperatingActivities', 'NetCashProvidedByUsedInOperatingActivitiesContinuingOperations'] as const
 
-export const reclassAccounts = [
-  'AccountsReceivableNetCurrent', 'AccountsNotesAndOtherReceivablesNetCurrent',
-  'PrepaidExpenseAndOtherAssetsCurrent', 'PrepaidExpenseCurrent',
-  'OtherAssetsCurrent', 'InventoryNet', 'ShortTermInvestments', 'MarketableSecuritiesCurrent',
-  'DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent',
+export const reclassGroups = [
+  ['AccountsReceivableNetCurrent', 'AccountsNotesAndOtherReceivablesNetCurrent'],
+  ['PrepaidExpenseAndOtherAssetsCurrent', 'PrepaidExpenseCurrent', 'OtherAssetsCurrent'],
+  ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent'],
+  ['InventoryNet'],
 ] as const
+export const reclassAccounts = reclassGroups.flat()
 
 export const concepts = [
   ...assets, 'AssetsCurrent', 'AssetsNoncurrent',

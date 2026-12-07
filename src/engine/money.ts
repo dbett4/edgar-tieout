@@ -1,5 +1,6 @@
-const absolute = (value: bigint) => value < 0n ? -value : value
-export { absolute }
+export const absolute = (value: bigint) => value < 0n ? -value : value
+
+export type Wire<T> = T extends bigint ? string : T extends object ? { [K in keyof T]: Wire<T[K]> } : T
 
 export function toCents(dollars: string): bigint {
   const decimal = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(dollars)
@@ -23,7 +24,19 @@ export function wireJson(value: unknown, space?: number): string {
   return JSON.stringify(value, (_key, item) => typeof item === 'bigint' ? item.toString() : item, space)
 }
 
+export function toWire<T>(value: T): Wire<T>
+export function toWire(value: unknown): unknown {
+  if (typeof value === 'bigint') return value.toString()
+  if (Array.isArray(value)) return value.map(toWire)
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, toWire(item)]))
+  return value
+}
+
 export async function hash(value: unknown): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(wireJson(value)))
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  return hex(digest)
+}
+
+export function hex(bytes: ArrayBuffer | Uint8Array): string {
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
 }

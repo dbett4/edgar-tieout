@@ -161,11 +161,17 @@ td .state + small { margin-top: 4px; }
 }
 .schedule-receipt code, .receipt code { color: var(--tm-ivory); overflow-wrap: anywhere; }
 
+.lab-intro { margin: 8px 0 0; font-size: .82rem; max-width: 78ch; }
 .lab-buttons { padding-block: 12px; }
+.reclass { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 10px; padding: 14px 0 16px; border-top: 1px solid var(--tm-graphite); }
+.reclass h3 { flex-basis: 100%; margin: 0; font-size: .94rem; font-weight: 700; }
+.reclass label { display: grid; gap: 4px; font: .68rem var(--mono); color: var(--tm-slate); text-transform: uppercase; }
+.reclass select, .reclass input { min-height: 38px; max-width: 100%; padding: 8px 10px; border: 1px solid var(--tm-graphite); background: var(--tm-black); color: var(--tm-ivory); text-transform: none; }
+.reclass input { width: 16ch; font: .8rem var(--mono); }
 .lab-result > p { margin-block: 4px 10px; font-size: .85rem; }
 .lab-columns { display: grid; grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr); border: 1px solid var(--tm-graphite); }
 .lab-columns > div { padding: 16px; }
-.naive { background: var(--tm-black); border-right: 1px solid var(--tm-graphite); }
+.unguarded { background: var(--tm-black); border-right: 1px solid var(--tm-graphite); }
 .lab-columns h3 { font-size: .94rem; font-weight: 700; margin-bottom: 8px; }
 .lab-columns p { font-size: .87rem; }
 .decision-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin-bottom: 4px; font-family: var(--mono); }
@@ -214,7 +220,7 @@ td .state + small { margin-top: 4px; }
   .check > summary, .check > summary strong { font-size: .82rem; }
   .check-body { padding-inline: 7px; }
   .evidence-grid, .lab-columns { grid-template-columns: minmax(0, 1fr); }
-  .naive { border-right: 0; border-bottom: 1px solid var(--tm-graphite); }
+  .unguarded { border-right: 0; border-bottom: 1px solid var(--tm-graphite); }
   .flux-group > summary { padding-inline: 7px; }
   .flux-group > summary .muted { font-size: .61rem; }
   table, tbody { display: block; }

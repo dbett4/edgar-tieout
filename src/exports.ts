@@ -18,13 +18,13 @@ export function exportPack(result: ScheduleResult, format: 'json' | 'csv' | 'md'
   if (format === 'csv') {
     const rows: unknown[][] = [[
       'section', 'line_item', 'side', 'concept', 'period_start', 'period_end', 'form', 'accession',
-      'filed', 'filing_url', 'statement_url', 'source_amount_cents', 'figure_amount_cents', 'variance_cents',
+      'filed', 'filing_url', 'statement_url', 'source_amount_cents', 'source_amount_usd', 'figure_amount_cents', 'variance_cents',
       'status', 'source', 'fetched_at', 'receipt_sha256',
     ]]
     const append = (section: string, metric: string, side: string, figure: Figure | undefined, variance: bigint | undefined, status: string) => {
       for (const point of figure?.sources ?? [undefined]) {
         rows.push([section, metric, side, point?.concept, point?.start, point?.end, point?.form, point?.accn,
-          point?.filed, point?.filingUrl, point?.reportUrl, point?.cents, figure?.cents, variance, status,
+          point?.filed, point?.filingUrl, point?.reportUrl, point?.cents, point && formatUsd(point.cents), figure?.cents, variance, status,
           provenance.source, provenance.fetchedAt, receipt.sha256])
       }
     }

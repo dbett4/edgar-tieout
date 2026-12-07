@@ -1,8 +1,8 @@
 import { z } from 'zod'
 import { loadCompany } from './data/companies.ts'
 import { requestedFiling } from './data/normalize.ts'
-import { forms, type AuditReceipt, type Company, type TieOutSchedule } from './engine/domain.ts'
-import { scenarios, verifyProposal } from './engine/proposal.ts'
+import { forms, type AuditReceipt, type Company, type Concept, type TieOutSchedule } from './engine/domain.ts'
+import { reclassOptions, scenarios, verifyProposal, type ProposalLedger } from './engine/proposal.ts'
 import { buildSchedule, scheduleReceipt } from './engine/tieout.ts'
 
 const ticker = z.string().trim().min(1).max(16).regex(/^[A-Za-z0-9][A-Za-z0-9.-]*$/)
@@ -14,7 +14,7 @@ const threshold = z.number().min(0).max(100).refine(value => /^\d+(\.\d{1,2})?$/
 
 export const scheduleInput = z.strictObject({ ticker, form, live, threshold })
 export const reportFormat = z.enum(['json', 'csv', 'md'])
-const id = z.string().max(80).min(1)
+const id = z.string().max(128).min(1)
 const posting = z.strictObject({
   concept: z.templateLiteral(['us-gaap:', z.string().regex(/^[A-Za-z][A-Za-z0-9]{0,149}$/)]),
   deltaCents: z.string().regex(/^-?\d{1,30}$/),
@@ -56,14 +56,16 @@ export async function scheduleFor(options: ScheduleOptions) {
 export interface ScheduleResult {
   schedule: TieOutSchedule
   receipt: AuditReceipt
+  reclassAccounts: { concept: Concept; cents: bigint }[]
 }
 
 export async function scheduleResult(options: ScheduleOptions): Promise<ScheduleResult> {
-  const { schedule } = await scheduleFor(options)
-  return { schedule, receipt: await scheduleReceipt(schedule) }
+  const { company, schedule } = await scheduleFor(options)
+  const reclassAccounts = reclassOptions(company, schedule.filing).map(({ concept, cents }) => ({ concept, cents }))
+  return { schedule, receipt: await scheduleReceipt(schedule), reclassAccounts }
 }
 
-export async function proposalResult(options: z.output<typeof mcpProposalInput>) {
+export async function proposalResult(options: z.output<typeof mcpProposalInput>, ledger: ProposalLedger) {
   const { company, schedule } = await scheduleFor(options)
-  return verifyProposal(company, schedule, options)
+  return verifyProposal(company, schedule, options, ledger)
 }

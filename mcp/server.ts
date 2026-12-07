@@ -3,16 +3,18 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
   companyFor, companyInput, mcpProposalInput, mcpScheduleInput, proposalResult, scheduleFor,
 } from '../src/api.ts'
+import { ConfirmationLedger } from '../src/engine/ledger.ts'
+import { toWire, wireJson } from '../src/engine/money.ts'
+import type { Committed } from '../src/engine/proposal.ts'
 import { scheduleReceipt } from '../src/engine/tieout.ts'
-import { wireJson } from '../src/engine/money.ts'
 
 const server = new McpServer({ name: 'edgar-tieout', version: '1.0.0' })
+const ledger = new ConfirmationLedger<Committed>(process.env.EDGAR_CONFIRMATION_SECRET)
 
-async function result(get: () => Promise<object>) {
+async function result<T extends object>(get: () => Promise<T>) {
   try {
     const value = await get()
-    const text = wireJson(value)
-    return { content: [{ type: 'text' as const, text }], structuredContent: JSON.parse(text) }
+    return { content: [{ type: 'text' as const, text: wireJson(value) }], structuredContent: toWire(value) }
   } catch (error) {
     return { isError: true, content: [{ type: 'text' as const,
       text: error instanceof Error ? error.message : 'SEC evidence lookup failed.' }] }
@@ -20,7 +22,7 @@ async function result(get: () => Promise<object>) {
 }
 
 server.registerTool('lookup_company_facts', {
-  description: 'Read exact USD XBRL facts and SEC provenance by ticker or CIK.',
+  description: 'Return the USD XBRL facts the tie-out engine reads (balance sheet totals, cash, restricted cash, net income, revenue, operating income, operating cash flow, and reclassifiable current assets) for up to three recent 10-K and eight recent 10-Q filings, with SEC provenance. Look up by ticker or CIK. Uses the bundled snapshot for the seven flagship filers unless live is true.',
   inputSchema: companyInput,
 }, args => result(async () => companyFor(args)))
 
@@ -42,8 +44,8 @@ server.registerTool('analyze_period_flux', {
 }))
 
 server.registerTool('verify_proposed_adjustment', {
-  description: 'Preview a simulated close adjustment, confirm it with the issued token and idempotency key, or test a known fault.',
+  description: 'Preview a balanced reclassification between current asset accounts, confirm it with the issued HMAC token and idempotency key, replay it idempotently, or run one of four deterministic close fault scenarios.',
   inputSchema: mcpProposalInput,
-}, args => result(async () => proposalResult(args)))
+}, args => result(async () => proposalResult(args, ledger)))
 
 await server.connect(new StdioServerTransport())

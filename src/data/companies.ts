@@ -1,13 +1,15 @@
+import { z } from 'zod'
 import stored from './snapshots.json' with { type: 'json' }
 import { flagships } from './flagships.ts'
-import { exactSecJson, factsUrl, normalizeSec, requestedFiling, toCompany } from './normalize.ts'
-import { attachStatements, secText } from './reports.ts'
+import { exactSecJson, factsUrl, normalizeSec, requestedFiling, snapshotSchema, toCompany } from './normalize.ts'
+import { fetchStatements, SecHttpError, secText, statementsComplete, type StatementObservations } from './reports.ts'
 import type { Company, EdgarData, FilingForm } from '../engine/domain.ts'
 
-const snapshots = stored as unknown as EdgarData[]
+const snapshots: EdgarData[] = snapshotSchema.parse(stored)
 const tickerUrl = 'https://www.sec.gov/files/company_tickers.json'
 const liveTtl = 10 * 60 * 1000
 const tickerTtl = 24 * 60 * 60 * 1000
+const tickerRow = z.object({ ticker: z.string().min(1), cik_str: z.number().int().positive().max(9999999999) })
 type Lookup = { ticker: string; cik?: never } | { cik: string; ticker?: never }
 
 export class LookupError extends Error {
@@ -49,21 +51,18 @@ class Cache<T> {
 const normalizedTicker = (ticker: string) => ticker.toUpperCase().replaceAll('.', '-')
 const knownTicker = new Cache<Map<string, string>>(1, tickerTtl)
 const liveFacts = new Cache<EdgarData>(64, liveTtl)
-const liveReports = new Cache<EdgarData['statements']>(96, liveTtl)
+const liveReports = new Cache<StatementObservations>(96, liveTtl)
 
 async function resolveTicker(ticker: string): Promise<string> {
   const alias = normalizedTicker(ticker)
   const local = flagships.find(entry => entry.ticker === alias)
   if (local) return local.cik
   const map = await knownTicker.get(tickerUrl, async () => {
-    const raw: unknown = JSON.parse(await secText(tickerUrl))
+    const rows = z.record(z.string(), z.unknown()).parse(JSON.parse(await secText(tickerUrl)))
     const tickers = new Map<string, string>()
-    if (raw && typeof raw === 'object') {
-      for (const row of Object.values(raw)) {
-        if (row && typeof row.ticker === 'string' && Number.isSafeInteger(row.cik_str) && row.cik_str > 0 && row.cik_str <= 9999999999) {
-          tickers.set(normalizedTicker(row.ticker), String(row.cik_str).padStart(10, '0'))
-        }
-      }
+    for (const row of Object.values(rows)) {
+      const parsed = tickerRow.safeParse(row)
+      if (parsed.success) tickers.set(normalizedTicker(parsed.data.ticker), String(parsed.data.cik_str).padStart(10, '0'))
     }
     if (!tickers.size) throw new Error('SEC ticker map was empty.')
     return tickers
@@ -77,34 +76,28 @@ export async function loadCompany(target: Lookup, form: FilingForm, live: boolea
   const ticker = target.ticker ? normalizedTicker(target.ticker) : undefined
   const cik = target.cik?.padStart(10, '0')
   const bundled = snapshots.find(data => ticker ? data.ticker === ticker : data.cik === cik)
-  if (!live && bundled) return toCompany(bundled, 'verified-sec-snapshot')
+  if (!live && bundled) return toCompany(bundled, 'bundled-sec-snapshot')
   try {
-    const resolved = cik ?? await resolveTicker(ticker!)
-    const data = await liveFacts.get(resolved, async () => {
-      const raw = exactSecJson(await secText(factsUrl(resolved)))
-      return normalizeSec(raw, resolved, new Date().toISOString())
-    })
-    const companyData: EdgarData = { ...data, ticker: ticker ?? bundled?.ticker, statements: {} }
-    const company = toCompany(companyData, 'live-sec-edgar')
+    const resolved = cik ?? await resolveTicker(ticker ?? '')
+    const data = await liveFacts.get(resolved, async () =>
+      normalizeSec(exactSecJson(await secText(factsUrl(resolved))), resolved, new Date().toISOString()))
+    const company = toCompany({ ...data, ticker: ticker ?? bundled?.ticker }, 'live-sec-edgar')
     const filing = requestedFiling(company, form)
-    company.statements = await liveReports.get(`${resolved}:${filing.accn}`, async () => {
-      await attachStatements(companyData, filing)
-      return companyData.statements
+    const observed = await liveReports.get(`${resolved}:${filing.accn}`, async () => {
+      const statements = await fetchStatements(data, filing)
+      if (bundled && !statementsComplete(statements)) throw new Error('SEC statement tables did not provide all four supported rows.')
+      return statements
     }).catch(error => {
       if (bundled) throw error
       return {}
     })
-    const observed = company.statements[filing.accn]
-    if (bundled && (!observed?.incomeNet || !observed.cashFlowNet || !observed.cashFlowEnding || !observed.balanceCash)) {
-      throw new Error('SEC statement tables did not provide all four supported rows.')
-    }
-    return company
+    return { ...company, statements: { [filing.accn]: observed } }
   } catch (error) {
     if (error instanceof LookupError) throw error
     const message = error instanceof Error ? error.message : 'SEC data was unavailable.'
-    if (bundled) return toCompany(bundled, 'verified-sec-snapshot', message)
-    if (error instanceof RangeError || /No USD/.test(message)) throw new LookupError(422, message)
-    if (/HTTP 404/.test(message)) throw new LookupError(404, 'SEC company facts were not found for this CIK.')
+    if (bundled) return toCompany(bundled, 'bundled-sec-snapshot', message)
+    if (error instanceof RangeError) throw new LookupError(422, message)
+    if (error instanceof SecHttpError && error.status === 404) throw new LookupError(404, 'SEC company facts were not found for this CIK.')
     throw new LookupError(503, `Live SEC evidence is unavailable. ${message}`)
   }
 }

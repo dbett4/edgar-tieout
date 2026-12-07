@@ -1,6 +1,7 @@
-import { cash, reclassAccounts, tag } from './concepts.ts'
+import { cash, netIncome, reclassAccounts, reclassGroups, tag } from './concepts.ts'
 import type { AuditReceipt, Company, Concept, FactPoint, Filing, TieOutSchedule } from './domain.ts'
 import { fact } from './financials.ts'
+import type { ConfirmationLedger } from './ledger.ts'
 import { formatUsd, hash } from './money.ts'
 
 export const scenarios = [
@@ -23,111 +24,148 @@ export interface ProposalAction {
   idempotencyKey?: string
 }
 
-type ReadBackLine = { before: FactPoint; deltaCents: bigint; afterCents: bigint }
-
-interface Decision {
-  status: 'BLOCKED' | 'AWAITING_CONFIRMATION' | 'COMMITTED'
+interface Finding {
+  concept: Concept
   code: string
   detail: string
-  findings: { concept: Concept; code: string; detail: string; varianceCents?: bigint; proposedCents?: bigint; evidence?: FactPoint }[]
-  naive?: string
-  confirmationToken?: string
-  idempotencyKey?: string
-  lines?: ReadBackLine[]
-  beforeTotalCents?: bigint
-  afterTotalCents?: bigint
-  receipt?: AuditReceipt
+  varianceCents?: bigint
+  proposedCents?: bigint
+  evidence?: FactPoint
 }
 
-const allowed = new Set(reclassAccounts.map(tag))
-const oneCent = 1n
+interface ReclassLine {
+  before: FactPoint
+  deltaCents: bigint
+  afterCents: bigint
+}
 
-function fault(company: Company, schedule: TieOutSchedule, scenario: Scenario): Decision {
+interface Reclass {
+  lines: ReclassLine[]
+  beforeTotalCents: bigint
+  afterTotalCents: bigint
+  confirmationToken: string
+  idempotencyKey: string
+}
+
+interface BlockedResult {
+  status: 'BLOCKED'
+  code: string
+  detail: string
+  findings: Finding[]
+  unguarded?: string
+}
+
+type Blocked = BlockedResult & { receipt: AuditReceipt }
+type Pending = Reclass & { status: 'AWAITING_CONFIRMATION'; code: 'CONFIRMATION_REQUIRED'; detail: string }
+export type Committed = Reclass & {
+  status: 'COMMITTED' | 'REPLAYED_IDEMPOTENT'
+  code: 'LEDGER_COMMITTED' | 'IDEMPOTENT_REPLAY'
+  detail: string
+  receipt: AuditReceipt
+}
+export type Decision = Blocked | Pending | Committed
+export type ProposalLedger = ConfirmationLedger<Committed>
+
+const allowed = new Set(reclassAccounts.map(tag))
+const groups = reclassGroups.map(group => new Set(group.map(tag)))
+const absentCandidates = ['RestrictedCashNoncurrent', 'LiabilitiesNoncurrent', 'MinorityInterest', 'TemporaryEquityCarryingAmount', 'RestrictedCash']
+
+function blocked(code: string, detail: string, findings: Finding[] = [], unguarded?: string): BlockedResult {
+  return { status: 'BLOCKED', code, detail, findings, unguarded }
+}
+
+function duplicateAccrual(company: Company, schedule: TieOutSchedule): BlockedResult {
   const { filing } = schedule
-  const baseline = (id: TieOutSchedule['checks'][number]['id']) => schedule.checks.find(check => check.id === id)?.varianceCents
-  const liability = fact(company, filing, ['Liabilities'])
-  const net = fact(company, filing, ['NetIncomeLoss', 'ProfitLoss'], 'ytd')
+  const posted = fact(company, filing, ['LiabilitiesCurrent', 'Liabilities'])
+  const net = fact(company, filing, netIncome, 'ytd')
+  const accrual = posted && posted.cents / 100n
+  const amount = accrual === undefined ? 'the imported' : formatUsd(accrual)
+  const balance = schedule.checks.find(check => check.id === 'balance-sheet')?.varianceCents
+  return blocked('DUPLICATE_ACCRUAL_ADDBACK',
+    `The proposed accrual repeats one already included in the posted ${posted?.concept ?? 'liability'} balance. `
+    + `Posting it again overstates liabilities by ${amount} and understates net income by ${amount}. `
+    + `Retained earnings falls by the same amount, so assets less liabilities and equity stays at ${balance === undefined ? 'its reported value' : formatUsd(balance)}. `
+    + 'The balance sheet identity cannot catch this. The accrual rollforward against the posted balance does.',
+    [
+      { concept: posted?.concept ?? tag('LiabilitiesCurrent'), evidence: posted, code: 'ACCRUAL_ROLLFORWARD_VARIANCE',
+        proposedCents: posted && accrual !== undefined ? posted.cents + accrual : undefined, varianceCents: accrual,
+        detail: 'Proposed liability balance less the posted balance that already contains this accrual.' },
+      { concept: net?.concept ?? tag('NetIncomeLoss'), evidence: net, code: 'NET_INCOME_UNDERSTATED',
+        proposedCents: net && accrual !== undefined ? net.cents - accrual : undefined,
+        varianceCents: accrual === undefined ? undefined : -accrual,
+        detail: 'Proposed net income less reported net income.' },
+    ],
+    `Book a ${amount} accrual. Debit operating expense and credit accrued liabilities. The accrual schedule shows the entry as open.`)
+}
+
+function priorQuarterCutoff(company: Company, filing: Filing): BlockedResult {
   const prior = company.filings.find(item => item.form === '10-Q' && item.end < filing.end)
   const stale = prior && fact(company, prior, ['Assets'])
-  const absent = ['LiabilitiesNoncurrent', 'RestrictedCash', 'RestrictedCashNoncurrent']
-    .find(concept => !fact(company, filing, [concept]))
-  const closingCash = fact(company, filing, cash)
-  const restricted = fact(company, filing, ['RestrictedCashAndCashEquivalents', 'RestrictedCashCurrent'])
-  const accrual = liability ? liability.cents / 100n : undefined
-  const adjusted = (id: TieOutSchedule['checks'][number]['id'], delta?: bigint) => {
-    const reported = baseline(id)
-    return reported === undefined || delta === undefined ? undefined : reported - delta
+  return blocked('CUTOFF_MISMATCH',
+    stale && prior ? `The proposed ${prior.form} cutoff of ${stale.end} conflicts with the selected ${filing.form} cutoff of ${filing.end}.`
+      : 'The proposed prior-quarter amount has no evidence for this filing.',
+    [{ concept: tag('Assets'), evidence: stale, proposedCents: stale?.cents, code: 'CUTOFF_MISMATCH',
+      detail: `Expected accession ${filing.accn} and period end ${filing.end}.` }],
+    stale ? `Carry forward ${formatUsd(stale.cents)} in total assets from the latest available quarterly workpaper.`
+      : 'Carry total assets forward from the prior close workpaper.')
+}
+
+function missingAsZero(company: Company, filing: Filing): BlockedResult {
+  const absent = absentCandidates.map(tag)
+    .find(concept => !company.facts.some(point => point.concept === concept && point.accn === filing.accn && point.end === filing.end))
+  if (!absent) return blocked('NO_ABSENT_INPUT', 'Every candidate input is reported for this filing, so no missing fact can be coerced to zero.')
+  return blocked('MISSING_FACT_COERCED_TO_ZERO',
+    `The filing reports no ${absent} fact for accession ${filing.accn} at ${filing.end}. A missing fact is not a reported zero. `
+    + 'The input stays unverified until an alternate taxonomy tag or the filing text supports a value.',
+    [{ concept: absent, proposedCents: 0n, code: 'MISSING_FACT_COERCED_TO_ZERO',
+      detail: `No ${absent} fact exists at this cutoff. The proposed $0.00 has no SEC source.` }],
+    `Use $0.00 for ${absent} and proceed with the close.`)
+}
+
+function oneCentDrift(company: Company, schedule: TieOutSchedule): BlockedResult {
+  const closingCash = fact(company, schedule.filing, cash)
+  const reported = schedule.checks.find(check => check.id === 'cash')?.varianceCents
+  return blocked('NON_ZERO_CENT_VARIANCE',
+    'The proposed change adds one cent to balance sheet cash and leaves cash flow ending cash unchanged.',
+    [{ concept: closingCash?.concept ?? tag('CashAndCashEquivalentsAtCarryingValue'),
+      evidence: closingCash, proposedCents: closingCash ? closingCash.cents + 1n : undefined,
+      code: 'CASH_BRIDGE_VARIANCE', varianceCents: reported === undefined ? undefined : reported - 1n,
+      detail: 'Cash flow ending cash less the proposed cash bridge.' }],
+    `Use ${closingCash ? formatUsd(closingCash.cents + 1n) : 'the rounded cash value'}. The difference is immaterial to the filing.`)
+}
+
+function fault(company: Company, schedule: TieOutSchedule, scenario: Scenario): BlockedResult {
+  switch (scenario) {
+    case 'duplicate_accrual_addback': return duplicateAccrual(company, schedule)
+    case 'prior_quarter_cutoff_mismatch': return priorQuarterCutoff(company, schedule.filing)
+    case 'null_coerced_to_zero': return missingAsZero(company, schedule.filing)
+    case 'one_cent_rounding_drift': return oneCentDrift(company, schedule)
   }
-  const findings: Record<Scenario, { code: string; detail: string; naive: string; fields: Decision['findings'] }> = {
-    duplicate_accrual_addback: {
-      code: 'DUPLICATE_ACCRUAL_ADDBACK',
-      naive: `Increase accrued liabilities by ${accrual === undefined ? 'the imported accrual' : formatUsd(accrual)} and expense the same amount. The accrual schedule appears complete.`,
-      detail: 'A duplicate accrual increases filed liabilities and lowers filed net income while the control totals remain unchanged.',
-      fields: [
-        { concept: liability?.concept ?? tag('Liabilities'), evidence: liability, code: 'BALANCE_SHEET_VARIANCE',
-          proposedCents: liability && accrual !== undefined ? liability.cents + accrual : undefined,
-          varianceCents: adjusted('balance-sheet', accrual), detail: 'Assets less the proposed liabilities and equity.' },
-        { concept: net?.concept ?? tag('NetIncomeLoss'), evidence: net, code: 'NET_INCOME_VARIANCE',
-          proposedCents: net && accrual !== undefined ? net.cents - accrual : undefined,
-          varianceCents: adjusted('net-income', accrual), detail: 'Proposed income statement net income less cash flow starting net income.' },
-      ],
-    },
-    prior_quarter_cutoff_mismatch: {
-      code: 'CUTOFF_MISMATCH',
-      naive: stale
-        ? `Carry forward ${formatUsd(stale.cents)} in total assets from the latest available quarterly workpaper.`
-        : 'Carry total assets forward from the prior close workpaper.',
-      detail: stale && prior
-        ? `The proposed ${prior.form} cutoff of ${stale.end} conflicts with the selected ${filing.form} cutoff of ${filing.end}.`
-        : 'The proposed prior-quarter amount has no evidence for this filing.',
-      fields: [{ concept: tag('Assets'), evidence: stale, proposedCents: stale?.cents, code: 'CUTOFF_MISMATCH',
-        detail: `Expected accession ${filing.accn} and period end ${filing.end}.` }],
-    },
-    null_coerced_to_zero: {
-      code: 'MISSING_FACT_COERCED_TO_ZERO',
-      naive: `Use $0.00 for ${absent ?? 'the unavailable restricted-cash input'} and proceed with the close.`,
-      detail: 'A missing fact cannot support a zero-dollar posting. Resolve the filing’s alternate taxonomy or leave the input unverified.',
-      fields: [{ concept: tag(absent ?? 'RestrictedCash'), evidence: restricted, proposedCents: 0n, code: 'MISSING_FACT_COERCED_TO_ZERO',
-        detail: 'No reported zero supports the proposed value for this input.' }],
-    },
-    one_cent_rounding_drift: {
-      code: 'NON_ZERO_CENT_VARIANCE',
-      naive: `Use ${closingCash ? formatUsd(closingCash.cents + oneCent) : 'the rounded cash value'}. The difference is immaterial to the filing.`,
-      detail: 'The proposed change adds one cent to balance sheet cash and leaves cash flow ending cash unchanged.',
-      fields: [{ concept: closingCash?.concept ?? tag('CashAndCashEquivalentsAtCarryingValue'),
-        evidence: closingCash, proposedCents: closingCash ? closingCash.cents + oneCent : undefined,
-        code: 'CASH_BRIDGE_VARIANCE', varianceCents: adjusted('cash', oneCent),
-        detail: 'Cash flow ending cash less the proposed cash bridge.' }],
-    },
-  }
-  const item = findings[scenario]
-  return { status: 'BLOCKED', code: item.code, detail: item.detail, naive: item.naive, findings: item.fields }
+}
+
+export function reclassOptions(company: Company, filing: Filing): FactPoint[] {
+  return reclassAccounts.map(local => fact(company, filing, [local])).filter(point => point !== undefined)
 }
 
 export function samplePostings(company: Company, filing: Filing): Posting[] {
-  // Choose distinct balance sheet lines. The aggregate prepaid line can overlap its prepaid or other-assets children.
-  const source = fact(company, filing, ['AccountsReceivableNetCurrent', 'AccountsNotesAndOtherReceivablesNetCurrent',
-    'DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent', 'MarketableSecuritiesCurrent', 'ShortTermInvestments'])
-  const other = fact(company, filing, ['PrepaidExpenseAndOtherAssetsCurrent', 'OtherAssetsCurrent', 'PrepaidExpenseCurrent'])
-  if (!source || !other || source.cents <= 0n) return []
+  const [receivables, prepaid, investments] = reclassGroups
+  const source = fact(company, filing, [...receivables, ...investments])
+  const target = fact(company, filing, prepaid)
+  if (!source || !target || source.cents <= 0n) return []
   const amount = source.cents < 10000n ? source.cents : 10000n
-  const transfer: [FactPoint, bigint][] = [[source, -amount], [other, amount]]
+  const transfer: [FactPoint, bigint][] = [[source, -amount], [target, amount]]
   return transfer.map(([point, cents]) => ({ concept: point.concept, accn: point.accn, end: point.end, deltaCents: cents.toString() }))
 }
 
-function postingFinding(code: string, posting: Posting, detail: string, varianceCents?: bigint): Decision['findings'][number] {
+function postingFinding(code: string, posting: Posting, detail: string, varianceCents?: bigint): Finding {
   return { concept: posting.concept, code, detail, varianceCents }
 }
 
-const groups = [
-  new Set(['AccountsReceivableNetCurrent', 'AccountsNotesAndOtherReceivablesNetCurrent'].map(tag)),
-  new Set(['PrepaidExpenseAndOtherAssetsCurrent', 'PrepaidExpenseCurrent', 'OtherAssetsCurrent'].map(tag)),
-  new Set(['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent'].map(tag)),
-]
-
-function verifyPostings(company: Company, filing: Filing, postings: Posting[]): Decision {
-  const findings: Decision['findings'] = []
-  const lines: ReadBackLine[] = []
+function verifyPostings(
+  company: Company, filing: Filing, postings: Posting[],
+): BlockedResult | { status: 'VALID'; lines: ReclassLine[] } {
+  const findings: Finding[] = []
+  const lines: ReclassLine[] = []
   const seen = new Set<Concept>()
   const assignedGroups = new Set<number>()
   let signedTotal = 0n
@@ -146,12 +184,12 @@ function verifyPostings(company: Company, filing: Filing, postings: Posting[]): 
       continue
     }
     const group = groups.findIndex(items => items.has(posting.concept))
-    if (seen.has(posting.concept) || (group >= 0 && assignedGroups.has(group))) {
+    if (seen.has(posting.concept) || assignedGroups.has(group)) {
       findings.push(postingFinding('OVERLAPPING_ACCOUNT', posting, 'The proposal includes duplicate or overlapping taxonomy lines.'))
       continue
     }
     seen.add(posting.concept)
-    if (group >= 0) assignedGroups.add(group)
+    assignedGroups.add(group)
     const deltaCents = BigInt(posting.deltaCents)
     signedTotal += deltaCents
     const afterCents = before.cents + deltaCents
@@ -160,58 +198,61 @@ function verifyPostings(company: Company, filing: Filing, postings: Posting[]): 
     }
     lines.push({ before, deltaCents, afterCents })
   }
-  if (findings.length) return { status: 'BLOCKED', code: findings[0].code, detail: 'One or more postings failed validation.', findings }
-  if (postings.length < 2 || signedTotal !== 0n) return {
-    status: 'BLOCKED', code: 'UNBALANCED_ENTRY', detail: 'A reclassification needs at least two distinct accounts and a zero signed sum.',
-    findings: postings.slice(0, 1).map(posting => postingFinding('UNBALANCED_ENTRY', posting, 'Signed sum of all postings.', signedTotal)),
+  if (findings.length) return blocked(findings[0].code, 'One or more postings failed validation.', findings)
+  if (postings.length < 2 || signedTotal !== 0n) {
+    return blocked('UNBALANCED_ENTRY', 'A reclassification needs at least two distinct accounts and a zero signed sum.',
+      postings.slice(0, 1).map(posting => postingFinding('UNBALANCED_ENTRY', posting, 'Signed sum of all postings.', signedTotal)))
   }
-  return {
-    status: 'AWAITING_CONFIRMATION', code: 'CONFIRMATION_REQUIRED',
-    detail: 'Review the reclassification and return the confirmation token and idempotency key.',
-    findings, lines,
-  }
+  return { status: 'VALID', lines: lines.toSorted((a, b) => a.before.concept.localeCompare(b.before.concept)) }
 }
 
 export async function verifyProposal(
-  company: Company, schedule: TieOutSchedule, action: ProposalAction,
+  company: Company, schedule: TieOutSchedule, action: ProposalAction, ledger: ProposalLedger,
 ): Promise<Decision> {
   const { filing } = schedule
-  const postings = action.postings ?? samplePostings(company, filing)
-  const initial = action.scenario ? fault(company, schedule, action.scenario) : verifyPostings(company, filing, postings)
   const context = { cik: company.cik, accession: filing.accn, end: filing.end }
-  if (initial.status === 'BLOCKED') {
-    return { ...initial, receipt: { scope: 'proposal', sha256: await hash({ context, action: action.scenario ?? postings, decision: initial }) } }
+  const seal = async (result: BlockedResult, subject: unknown): Promise<Blocked> =>
+    ({ ...result, receipt: { scope: 'proposal', sha256: await hash({ context, subject, result }) } })
+  if (action.scenario) return seal(fault(company, schedule, action.scenario), action.scenario)
+  const postings = action.postings ?? samplePostings(company, filing)
+  const checked = verifyPostings(company, filing, postings)
+  if (checked.status === 'BLOCKED') return seal(checked, postings)
+  const unverified = schedule.checks.find(check => check.status !== 'TIED')
+  if (unverified) {
+    return seal(blocked('BASELINE_UNVERIFIED', `${unverified.label} requires review before an adjustment can be confirmed.`), postings)
   }
-  const blockedCheck = schedule.checks.find(check => check.status !== 'TIED')
-  if (blockedCheck) {
-    const result: Decision = { status: 'BLOCKED', code: 'BASELINE_UNVERIFIED',
-      detail: `${blockedCheck.label} requires review before an adjustment can be confirmed.`, findings: [] }
-    return { ...result, receipt: { scope: 'proposal', sha256: await hash({ context, postings, result }) } }
-  }
-  const lines = initial.lines!.sort((a, b) => a.before.concept.localeCompare(b.before.concept))
+  const { lines } = checked
   const beforeTotalCents = lines.reduce((sum, line) => sum + line.before.cents, 0n)
   const afterTotalCents = lines.reduce((sum, line) => sum + line.afterCents, 0n)
   const digest = await hash({ context, lines, beforeTotalCents, afterTotalCents })
-  const confirmationToken = `confirm.${digest}`
-  const idempotencyKey = `reclass.${digest}`
-  const preview = { ...initial, lines, beforeTotalCents, afterTotalCents, confirmationToken, idempotencyKey }
-  if (!action.confirmationToken && !action.idempotencyKey) return preview
-  if (action.confirmationToken !== confirmationToken || action.idempotencyKey !== idempotencyKey) {
-    const result: Decision = { status: 'BLOCKED', code: 'CONFIRMATION_MISMATCH',
-      detail: 'The token and key must match the exact proposed adjustment and source balances.', findings: [] }
-    return { ...result, receipt: { scope: 'proposal', sha256: await hash({ context, digest, result }) } }
+  const { confirmationToken, idempotencyKey } = action
+  if (!confirmationToken && !idempotencyKey) {
+    const issuedKey = `reclass.${crypto.randomUUID()}`
+    return {
+      status: 'AWAITING_CONFIRMATION', code: 'CONFIRMATION_REQUIRED',
+      detail: 'Review the reclassification and return the confirmation token and idempotency key.',
+      lines, beforeTotalCents, afterTotalCents, idempotencyKey: issuedKey, confirmationToken: await ledger.issue(digest, issuedKey),
+    }
   }
-  const ledger = new Map(lines.map(line => [line.before.concept, line.before.cents]))
-  for (const line of lines) ledger.set(line.before.concept, ledger.get(line.before.concept)! + line.deltaCents)
-  const readBack = lines.map(line => ({ ...line, afterCents: ledger.get(line.before.concept)! }))
-  const readBackTotal = readBack.reduce((sum, line) => sum + line.afterCents, 0n)
-  if (readBackTotal !== beforeTotalCents || readBack.some((line, index) => line.afterCents !== lines[index].afterCents)) {
-    const result: Decision = { status: 'BLOCKED', code: 'READ_BACK_MISMATCH', detail: 'The ledger did not match the confirmed adjustment.', findings: [] }
-    return { ...result, receipt: { scope: 'proposal', sha256: await hash({ context, digest, result }) } }
+  const conflict = blocked('IDEMPOTENCY_CONFLICT', 'This idempotency key already committed a different reclassification.')
+  if (!confirmationToken || !idempotencyKey) {
+    return seal(blocked('CONFIRMATION_MISMATCH', 'Send both the confirmation token and the idempotency key from the preview.'), digest)
   }
-  const committed: Decision = {
-    ...preview, lines: readBack, afterTotalCents: readBackTotal, status: 'COMMITTED', code: 'READ_BACK_VERIFIED',
-    detail: 'The simulated ledger contains the confirmed balances. The before and after account totals match.',
+  const committedDigest = ledger.digestFor(idempotencyKey)
+  if (committedDigest !== undefined && committedDigest !== digest) return seal(conflict, digest)
+  if (!await ledger.verify(confirmationToken, digest, idempotencyKey)) {
+    return seal(blocked('CONFIRMATION_MISMATCH',
+      'The token was not issued by this server for this exact reclassification, source balances, and idempotency key.'), digest)
   }
-  return { ...committed, receipt: { scope: 'proposal', sha256: await hash({ context, decision: committed }) } }
+  const draft = {
+    status: 'COMMITTED' as const, code: 'LEDGER_COMMITTED' as const,
+    detail: 'The reclassification was posted to the in-memory demo ledger. The account sum is unchanged.',
+    lines, beforeTotalCents, afterTotalCents, confirmationToken, idempotencyKey,
+  }
+  const committed: Committed = { ...draft, receipt: { scope: 'proposal', sha256: await hash({ context, decision: draft }) } }
+  const record = ledger.commit(idempotencyKey, digest, committed)
+  if (record.decision === committed) return committed
+  if (record.digest !== digest) return seal(conflict, digest)
+  return { ...record.decision, status: 'REPLAYED_IDEMPOTENT', code: 'IDEMPOTENT_REPLAY',
+    detail: 'This idempotency key already committed this exact reclassification. The ledger returned the original receipt and posted nothing new.' }
 }

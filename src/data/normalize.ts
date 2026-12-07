@@ -1,13 +1,32 @@
+import { z } from 'zod'
 import { concepts, tag } from '../engine/concepts.ts'
-import { forms, type Company, type EdgarData, type FactRecord, type FiscalPeriod, type Filing, type FilingForm, type Provenance } from '../engine/domain.ts'
+import {
+  fiscalPeriods, forms, statementLines,
+  type Company, type EdgarData, type FactRecord, type Filing, type FilingForm, type Provenance,
+} from '../engine/domain.ts'
 import { toCents } from '../engine/money.ts'
 
 const date = /^\d{4}-\d{2}-\d{2}$/
 const accession = /^\d{10}-\d{2}-\d{6}$/
-const periods = new Set(['FY', 'Q1', 'Q2', 'Q3', 'Q4'])
 const conceptSet = new Set(concepts.map(tag))
 
-export function filingUrl(cik: string, accn: string): string {
+const conceptSchema = z.templateLiteral(['us-gaap:', z.string()])
+const factSchema = z.object({
+  val: z.string(), start: z.string().regex(date).optional(), end: z.string().regex(date), accn: z.string().regex(accession),
+  fy: z.number().int().optional(), fp: z.enum(fiscalPeriods).optional(), form: z.enum(forms), filed: z.string().regex(date),
+  frame: z.string().optional(),
+})
+const observationSchema = z.object({
+  concept: conceptSchema, val: z.string(), start: z.string().optional(), end: z.string(), file: z.string(), row: z.string(),
+})
+export const snapshotSchema = z.array(z.object({
+  ticker: z.string().optional(), cik: z.string().regex(/^\d{10}$/), entityName: z.string(),
+  fetchedAt: z.string(), sourceUrl: z.string(),
+  facts: z.partialRecord(conceptSchema, z.array(factSchema)),
+  statements: z.record(z.string(), z.partialRecord(z.enum(statementLines), observationSchema)),
+}))
+
+function filingUrl(cik: string, accn: string): string {
   return `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accn.replaceAll('-', '')}/`
 }
 
@@ -33,10 +52,11 @@ function parseFact(raw: unknown): FactRecord | undefined {
     || filed < end || (form !== '10-K' && form !== '10-Q')
     || (start !== undefined && (typeof start !== 'string' || !date.test(start) || start > end))) return
   try { toCents(val) } catch { return }
+  const period = fiscalPeriods.find(item => item === fp)
   return {
     val, ...(start ? { start } : {}), end, accn,
-    ...(Number.isInteger(fy) ? { fy: fy as number } : {}),
-    ...(typeof fp === 'string' && periods.has(fp) ? { fp: fp as FiscalPeriod } : {}),
+    ...(typeof fy === 'number' && Number.isInteger(fy) ? { fy } : {}),
+    ...(period ? { fp: period } : {}),
     form, filed, ...(typeof frame === 'string' ? { frame } : {}),
   }
 }
@@ -68,7 +88,7 @@ export function normalizeSec(body: unknown, cik: string, fetchedAt: string, tick
   }
   const filingIndex = (allFacts[tag('Assets')] ?? allFacts[tag('LiabilitiesAndStockholdersEquity')] ?? [])
     .filter(row => !row.start)
-  if (!filingIndex.length) throw new Error('No USD 10-K or 10-Q balance sheet facts were available.')
+  if (!filingIndex.length) throw new RangeError('No USD 10-K or 10-Q balance sheet facts were available.')
   const filings = filingsFrom(cik, filingIndex)
   const recent = forms.flatMap(form => filings.filter(row => row.form === form).slice(0, form === '10-K' ? 3 : 8))
   const endByAccn = new Map(recent.map(f => [f.accn, f.end]))

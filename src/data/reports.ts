@@ -1,25 +1,36 @@
-import { cash, cashFlowCash, netIncome, operatingCash, tag } from '../engine/concepts.ts'
-import { forms, type EdgarData, type Filing, type Observation, type StatementLine } from '../engine/domain.ts'
-import { toCents } from '../engine/money.ts'
-import { filingsFrom } from './normalize.ts'
+import { cash, cashFlowCash, cashFlowRestrictedCash, netIncome, operatingCash, tag } from '../engine/concepts.ts'
+import type { Concept, EdgarData, Filing, Observation, StatementLine } from '../engine/domain.ts'
+import { absolute, toCents } from '../engine/money.ts'
+import { durationDays } from '../engine/periods.ts'
 
-export const secHeaders = {
-  'User-Agent': 'DaveBettner-EdgarTieOut/1.0 (dbett4@gmail.com)',
-  Accept: 'application/json',
+const userAgent = 'DaveBettner-EdgarTieOut/1.0 (dbett4@gmail.com)'
+
+export class SecHttpError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
 }
 
 export async function secText(url: string): Promise<string> {
-  const response = await fetch(url, { headers: secHeaders, signal: AbortSignal.timeout(9000), redirect: 'manual' })
-  if (response.status >= 300 && response.status < 400) throw new Error(`SEC returned unexpected redirect HTTP ${response.status}.`)
-  if (!response.ok) throw new Error(`SEC returned HTTP ${response.status}.`)
+  const accept = new URL(url).pathname.endsWith('.json') ? 'application/json' : 'text/html,application/xml,*/*'
+  const response = await fetch(url, {
+    headers: { 'User-Agent': userAgent, Accept: accept }, signal: AbortSignal.timeout(9000), redirect: 'manual',
+  })
+  if (response.status >= 300 && response.status < 400) {
+    throw new SecHttpError(response.status, `SEC returned unexpected redirect HTTP ${response.status}.`)
+  }
+  if (!response.ok) throw new SecHttpError(response.status, `SEC returned HTTP ${response.status}.`)
   return response.text()
 }
 
-const days = (start: string, end: string) => (Date.parse(end) - Date.parse(start)) / 86400000 + 1
 type Report = 'cashFlow' | 'income' | 'balance'
+export type StatementObservations = Partial<Record<StatementLine, Observation>>
 
 function reportFiles(summary: string): Partial<Record<Report, string>> {
   const files: Partial<Record<Report, string>> = {}
+  let comprehensive: string | undefined
   for (const [record] of summary.matchAll(/<Report\b[^>]*>[\s\S]*?<\/Report>/g)) {
     if (!record.includes('<MenuCategory>Statements</MenuCategory>')) continue
     const title = record.match(/<ShortName>(.*?)<\/ShortName>/)?.[1] ?? ''
@@ -27,8 +38,11 @@ function reportFiles(summary: string): Partial<Record<Report, string>> {
     if (!file || /parenthetical/i.test(title)) continue
     if (/\bcash flows?\b/i.test(title)) files.cashFlow ??= file
     else if (/balance sheets?|financial position/i.test(title)) files.balance ??= file
-    else if (/\b(operations|income|earnings|profit and loss)\b/i.test(title) && !/comprehensive|equity|per share/i.test(title)) files.income ??= file
+    else if (/equity|per share/i.test(title)) continue
+    else if (/comprehensive (income|loss|earnings)/i.test(title)) comprehensive ??= file
+    else if (/\b(operations|income|earnings|profit and loss)\b/i.test(title)) files.income ??= file
   }
+  files.income ??= comprehensive
   return files
 }
 
@@ -38,10 +52,10 @@ function plain(html: string): string {
     .replace(/&(?:nbsp|#xA0);/gi, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim()
 }
 
-function columns(html: string): { end: string; months?: number }[] {
+function columns(table: string): { end: string; months?: number }[] {
   const groups: number[] = []
   const ends: string[] = []
-  for (const [, attrs, contents] of html.matchAll(/<th\b([^>]*)>([\s\S]*?)<\/th>/gi)) {
+  for (const [, attrs, contents] of table.matchAll(/<th\b([^>]*)>([\s\S]*?)<\/th>/gi)) {
     const label = plain(contents)
     const months = label.match(/^(\d+) Months? Ended$/i)?.[1]
     if (months) {
@@ -56,83 +70,95 @@ function columns(html: string): { end: string; months?: number }[] {
   return ends.map((end, index) => ({ end, months: groups[index] }))
 }
 
+function labelColumns(table: string): number {
+  return Number(table.match(/<th\b[^>]*class="tl"[^>]*>/i)?.[0].match(/colspan="(\d+)"/i)?.[1] ?? 1)
+}
+
+function scaleOf(table: string): number {
+  const unit = plain(table.split(/<\/tr>/i)[0]).match(/\$ in (thousands|millions|billions)/i)?.[1].toLowerCase()
+  return unit === 'thousands' ? 3 : unit === 'millions' ? 6 : unit === 'billions' ? 9 : 0
+}
+
 function valueInCell(cell: string, scale: number): string | undefined {
   const raw = plain(cell.replace(/<sup\b[^>]*>[\s\S]*?<\/sup>/gi, '')).replace(/[,$\s]/g, '')
-  if (/^[—–-]$/.test(raw)) return '0'
   const signed = raw.replace(/^\((.*)\)$/, '-$1')
   if (/^-?\d+(\.\d+)?$/.test(signed)) return `${signed}e${scale}`
 }
 
-function extract(
-  data: EdgarData, filing: Filing, html: string, file: string, line: StatementLine, start?: string,
-): Observation | undefined {
+function preferUnroundedFact(
+  data: EdgarData, filing: Filing, concept: Concept, start: string | undefined, shown: string, scale: number,
+): string {
+  const shownCents = toCents(shown)
+  const quantum = 10n ** BigInt(scale + 2)
+  const agrees = (data.facts[concept] ?? [])
+    .filter(point => point.accn === filing.accn && point.end === filing.end && point.start === start)
+    .filter(point => {
+      const cents = toCents(point.val)
+      const rounded = ((absolute(cents) + quantum / 2n) / quantum) * quantum
+      return shownCents === cents || shownCents === (cents < 0n ? -rounded : rounded)
+    })
+  return new Set(agrees.map(point => toCents(point.val))).size === 1 ? agrees[0].val : shown
+}
+
+interface RowSpec {
+  allowed: readonly string[]
+  pick: 'first' | 'ranked'
+  label?: RegExp
+  start?: string
+}
+
+const netIncomeLabel = /\b(net (income|loss|earnings)|profit|loss)\b/i
+
+function extract(data: EdgarData, filing: Filing, html: string, file: string, spec: RowSpec): Observation | undefined {
   const table = html.match(/<table\b[^>]*class="report"[^>]*>([\s\S]*?)<\/table>/i)?.[1]
   if (!table) return
-  const period = start ? Math.round(days(start, filing.end) / 30.4375) : undefined
-  const col = columns(table).findIndex(c => c.end === filing.end && (period === undefined || c.months === period))
+  const { start } = spec
+  const months = start ? Math.round(durationDays(start, filing.end) / 30.4375) : undefined
+  const col = columns(table).findIndex(c => c.end === filing.end && (months === undefined || c.months === months))
   if (col < 0) return
-  const scale = { thousands: 3, millions: 6, billions: 9 }[
-    plain(table.split(/<\/tr>/i)[0]).match(/\$ in (Thousands|Millions|Billions)/i)?.[1]?.toLowerCase() as 'millions'
-  ] ?? 0
-  const allowed: readonly string[] = line === 'balanceCash' ? cash : line === 'cashFlowEnding' ? cashFlowCash : netIncome
+  const offset = labelColumns(table)
+  const scale = scaleOf(table)
   const hits: Observation[] = []
   for (const [tr] of table.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)) {
     const cells = [...tr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)]
     const local = cells[0]?.[1].match(/defref_us-gaap_(\w+)/)?.[1]
-    if (!local || !allowed.includes(local)) continue
+    if (!local || !spec.allowed.includes(local)) continue
     const row = plain(cells[0][1])
-    if (line === 'cashFlowEnding' && !/\bend(?:ing)?\b/i.test(row)) continue
-    const label = line === 'incomeNet' || line === 'cashFlowNet'
-    if (label && !/\b(net (income|loss|earnings)|profit|loss)\b/i.test(row)) continue
-    const cell = cells[col + 1]?.[1]
-    const val = cell === undefined ? undefined : valueInCell(cell, scale)
-    if (!val) continue
+    if (/discontinued/i.test(row) || (spec.label && !spec.label.test(row))) continue
+    const cell = cells[col + offset]?.[1]
+    const shown = cell === undefined ? undefined : valueInCell(cell, scale)
+    if (!shown) continue
     const concept = tag(local)
-    // Prefer the unrounded company fact when it agrees with the rendered statement's precision.
-    const shown = toCents(val)
-    const quantum = 10n ** BigInt(scale + 2)
-    const candidates = (data.facts[concept] ?? []).filter(p => p.accn === filing.accn && p.end === filing.end && p.start === start)
-    const agrees = candidates.filter(point => {
-      const cents = toCents(point.val)
-      const magnitude = cents < 0n ? -cents : cents
-      const rounded = ((magnitude + quantum / 2n) / quantum) * quantum
-      return shown === cents || shown === (cents < 0n ? -rounded : rounded)
-    })
-    const exact = new Set(agrees.map(p => toCents(p.val)))
-    hits.push({ concept, val: exact.size === 1 ? agrees[0].val : val, start, end: filing.end, file, row })
+    hits.push({ concept, val: preferUnroundedFact(data, filing, concept, start, shown, scale), start, end: filing.end, file, row })
   }
-  if (line === 'cashFlowNet' || line === 'cashFlowEnding') return hits[0]
-  return allowed.map(local => hits.find(hit => hit.concept === tag(local))).find(Boolean)
+  if (spec.pick === 'first') return hits[0]
+  return spec.allowed.map(local => hits.find(hit => hit.concept === tag(local))).find(Boolean)
 }
 
-export async function attachStatements(data: EdgarData, filing: Filing, get = secText): Promise<void> {
+export async function fetchStatements(data: EdgarData, filing: Filing, get = secText): Promise<StatementObservations> {
   const files = reportFiles(await get(filing.filingUrl + 'FilingSummary.xml'))
-  const reports = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([role, file]) => {
-    try {
-      return [role, await get(filing.filingUrl + file)]
-    } catch {
-      return [role, '']
-    }
-  })))
+  const reports: Partial<Record<Report, string>> = Object.fromEntries(await Promise.all(
+    Object.entries(files).map(async ([role, file]) => [role, await get(filing.filingUrl + file)]),
+  ))
   const start = operatingCash.flatMap(local => data.facts[tag(local)] ?? [])
-    .filter(p => p.accn === filing.accn && p.end === filing.end && p.start)
-    .map(p => p.start!)
+    .filter(point => point.accn === filing.accn && point.end === filing.end && point.start)
+    .map(point => point.start)
     .sort()[0]
-  const observations: Partial<Record<StatementLine, Observation>> = {}
-  const lines = [
-    ['balanceCash', 'balance', undefined], ['cashFlowEnding', 'cashFlow', undefined],
-    ['cashFlowNet', 'cashFlow', start], ['incomeNet', 'income', start],
-  ] as const
-  for (const [line, role, from] of lines) {
-    const file = files[role]
-    if (!file || !reports[role] || ((line === 'cashFlowNet' || line === 'incomeNet') && !from)) continue
-    const point = extract(data, filing, reports[role], file, line, from)
-    if (point) observations[line] = point
+  const read = (report: Report, spec: RowSpec) => {
+    const file = files[report]
+    const html = reports[report]
+    return file && html ? extract(data, filing, html, file, spec) : undefined
   }
-  data.statements[filing.accn] = observations
+  const cashFlowNet = start ? read('cashFlow', { allowed: netIncome, pick: 'first', label: netIncomeLabel, start }) : undefined
+  const sameConcept = cashFlowNet ? [cashFlowNet.concept.slice('us-gaap:'.length), ...netIncome] : netIncome
+  return {
+    balanceCash: read('balance', { allowed: [...cash, ...cashFlowRestrictedCash], pick: 'ranked' }),
+    cashFlowEnding: read('cashFlow', { allowed: cashFlowCash, pick: 'ranked', label: /\bend(?:ing)?\b/i }),
+    cashFlowNet,
+    incomeNet: start ? read('income', { allowed: sameConcept, pick: 'ranked', label: netIncomeLabel, start }) : undefined,
+  }
 }
 
-export function recentFilings(data: EdgarData): Filing[] {
-  const filings = filingsFrom(data.cik, data.facts[tag('Assets')] ?? data.facts[tag('LiabilitiesAndStockholdersEquity')] ?? [])
-  return forms.flatMap(form => filings.find(f => f.form === form) ?? [])
+export function statementsComplete(observed: StatementObservations | undefined): boolean {
+  return !!observed?.balanceCash && !!observed.cashFlowEnding && !!observed.cashFlowNet && !!observed.incomeNet
 }

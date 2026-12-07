@@ -1,6 +1,7 @@
 export const forms = ['10-K', '10-Q'] as const
 export type FilingForm = typeof forms[number]
-export type FiscalPeriod = 'FY' | 'Q1' | 'Q2' | 'Q3' | 'Q4'
+export const fiscalPeriods = ['FY', 'Q1', 'Q2', 'Q3', 'Q4'] as const
+export type FiscalPeriod = typeof fiscalPeriods[number]
 export type Concept = `us-gaap:${string}`
 
 export interface FactRecord {
@@ -23,7 +24,8 @@ export interface FactPoint extends Omit<FactRecord, 'val'> {
   statementRow?: string
 }
 
-export type StatementLine = 'incomeNet' | 'cashFlowNet' | 'cashFlowEnding' | 'balanceCash'
+export const statementLines = ['incomeNet', 'cashFlowNet', 'cashFlowEnding', 'balanceCash'] as const
+export type StatementLine = typeof statementLines[number]
 export interface Observation {
   concept: Concept
   val: string
@@ -44,7 +46,7 @@ export interface EdgarData {
 }
 
 export interface Provenance {
-  source: 'live-sec-edgar' | 'verified-sec-snapshot'
+  source: 'live-sec-edgar' | 'bundled-sec-snapshot'
   fetchedAt: string
   sourceUrl: string
   fallbackReason?: string

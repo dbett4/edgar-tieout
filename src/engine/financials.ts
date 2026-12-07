@@ -1,20 +1,17 @@
 import {
-  assets, cash, cashFlowCash, redeemableNci, restrictedCurrent, restrictedNoncurrent, restrictedTotal,
+  assets, cash, cashFlowRestrictedCash, redeemableNci, restrictedCurrent, restrictedNoncurrent, restrictedTotal,
   tag, temporaryEquity, totalEquity,
 } from './concepts.ts'
 import type { Check, Company, FactPoint, Figure, Filing, StatementLine } from './domain.ts'
 import { toCents } from './money.ts'
-
-export const durationDays = (start: string, end: string) => Math.round((Date.parse(end) - Date.parse(start)) / 86400000) + 1
-export const nextDay = (day: string) => new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10)
+import { durationDays, isQuarter } from './periods.ts'
 
 export function fact(
   company: Company, filing: Filing, aliases: readonly string[], period: 'instant' | 'quarter' | 'ytd' = 'instant',
 ): FactPoint | undefined {
   for (const local of aliases) {
     const matches = company.facts.filter(p => p.concept === tag(local) && p.accn === filing.accn && p.end === filing.end
-      && (period === 'instant' ? !p.start
-        : p.start && (period === 'ytd' || (durationDays(p.start, p.end) >= 75 && durationDays(p.start, p.end) <= 106))))
+      && (period === 'instant' ? !p.start : p.start && (period === 'ytd' || isQuarter(durationDays(p.start, p.end)))))
     matches.sort((a, b) => (a.start ?? '').localeCompare(b.start ?? ''))
     const first = matches[0]
     if (first && !matches.some(p => p.start === first.start && p.cents !== first.cents)) return first
@@ -59,49 +56,62 @@ function temporaryComponents(company: Company, filing: Filing): FactPoint[] {
 
 export function balanceCheck(company: Company, filing: Filing): Check {
   const get = (aliases: readonly string[]) => fact(company, filing, aliases)
+  const label = 'Balance sheet identity'
   const lhs = figure('Total assets', get(assets))
-  const crossCheck = figure('Reported liabilities and equity', get(['LiabilitiesAndStockholdersEquity']))
+  const reported = figure('Reported liabilities and equity', get(['LiabilitiesAndStockholdersEquity']))
   const liability = get(['Liabilities'])
   const current = get(['LiabilitiesCurrent'])
   const noncurrent = get(['LiabilitiesNoncurrent'])
   const liabilities = liability ? [liability] : current && noncurrent ? [current, noncurrent] : []
   const equity = get(totalEquity)
-  const noncontrolling = equity?.concept === tag('StockholdersEquity') ? get(['MinorityInterest']) : undefined
+  if (!liabilities.length || !equity) {
+    const rhs = reported && { ...reported, method: 'Reported total line check (separate Liabilities total not tagged)' }
+    const note = rhs
+      ? 'Compares assets to the filing\'s combined liabilities-and-equity line. The filing does not tag a separate liabilities total, so this is not an independent component sum.'
+      : 'The filing has no supported liabilities-and-equity total or complete component set.'
+    return compare('balance-sheet', label, lhs, rhs, note, 'BALANCE_SHEET_VARIANCE')
+  }
+  const noncontrolling = equity.concept === tag('StockholdersEquity') ? get(['MinorityInterest']) : undefined
   const temporary = temporaryComponents(company, filing)
   const components = [...liabilities, equity, noncontrolling, ...temporary].filter(p => p !== undefined)
-  const rhs = liabilities.length && equity ? sum('Liabilities + equity', components, 'Sum of disclosed balance sheet components.') : crossCheck
-  const note = !rhs ? 'The filing has no supported liabilities-and-equity total or complete component set.'
-    : rhs === crossCheck ? 'Compares assets to the filing’s combined liabilities-and-equity line.'
-      : temporary.length ? 'Adds disclosed temporary equity to liabilities and permanent equity.'
-        : 'Adds reported liabilities and equity at the same balance sheet cutoff.'
-  const check = compare('balance-sheet', 'Balance sheet identity', lhs, rhs, note, 'BALANCE_SHEET_VARIANCE')
-  if (crossCheck && rhs !== crossCheck) {
-    check.crossCheck = crossCheck
-    if (lhs && lhs.cents !== crossCheck.cents && check.status === 'TIED') {
-      return { ...compare('balance-sheet', check.label, lhs, crossCheck,
-        'The reported combined total differs from assets. The component roll-up is shown separately.', 'REPORTED_TOTAL_VARIANCE'),
-        crossCheck: rhs }
-    }
+  const rhs = sum('Liabilities + equity', components, 'Sum of disclosed balance sheet components.')
+  const note = temporary.length ? 'Adds disclosed temporary equity to liabilities and permanent equity.'
+    : 'Adds reported liabilities and equity at the same balance sheet cutoff.'
+  const check = compare('balance-sheet', label, lhs, rhs, note, 'BALANCE_SHEET_VARIANCE')
+  if (!reported) return check
+  if (lhs && check.status === 'TIED' && lhs.cents !== reported.cents) {
+    return { ...compare('balance-sheet', label, lhs, reported,
+      'The reported combined total differs from assets. The component roll-up is shown separately.', 'REPORTED_TOTAL_VARIANCE'),
+    crossCheck: rhs }
   }
-  return check
+  return { ...check, crossCheck: reported }
+}
+
+function restrictedBridges(company: Company, filing: Filing): FactPoint[][] {
+  const totals = restrictedTotal.map(local => [fact(company, filing, [local])])
+  const split = [fact(company, filing, restrictedCurrent), fact(company, filing, restrictedNoncurrent)]
+  return [...totals, split].map(parts => parts.filter(p => p !== undefined)).filter(parts => parts.length > 0)
 }
 
 export function cashCheck(company: Company, filing: Filing): Check {
-  const lhs = figure('Cash flow ending cash', observed(company, filing, 'cashFlowEnding')
-    ?? fact(company, filing, cashFlowCash.filter(name => !(cash as readonly string[]).includes(name))))
+  const label = 'Cash flow to balance sheet'
+  const lhs = figure('Cash flow ending cash', observed(company, filing, 'cashFlowEnding') ?? fact(company, filing, cashFlowRestrictedCash))
   const bs = observed(company, filing, 'balanceCash') ?? fact(company, filing, cash)
-  const restricted = fact(company, filing, restrictedTotal)
-  const parts = restricted ? [restricted] : [fact(company, filing, restrictedCurrent), fact(company, filing, restrictedNoncurrent)]
-    .filter(p => p !== undefined)
-  const rhs = bs && (parts.length
-    ? sum('Balance sheet cash + restricted cash', [bs, ...parts], 'Adds disclosed restricted cash from the filing.')
-    : figure('Balance sheet cash', bs))
-  const note = parts.length ? 'Adds the filing’s restricted-cash facts to cash and cash equivalents.'
-    : lhs && rhs && lhs.cents === rhs.cents ? 'Reported ending cash equals balance sheet cash. No bridge is needed.'
-      : 'A supported restricted-cash bridge or a statement line is missing.'
-  const check = compare('cash', 'Cash flow to balance sheet', lhs, rhs, note, 'CASH_BRIDGE_VARIANCE')
-  if (check.status === 'DRIFT' && !parts.length) return { ...check, status: 'REVIEW', code: 'RESTRICTED_CASH_BRIDGE_MISSING' }
-  return check
+  const plain = figure('Balance sheet cash', bs)
+  if (!bs || !plain) return compare('cash', label, lhs, undefined, 'Balance sheet cash is missing.', 'CASH_BRIDGE_VARIANCE')
+  const bridged = restrictedBridges(company, filing).map(parts => sum('Balance sheet cash + restricted cash', [bs, ...parts],
+    `Adds ${parts.map(p => p.concept).join(' and ')} from SEC Company Facts.`))
+  const rhs = [...bridged, plain].find(candidate => candidate.cents === lhs?.cents) ?? bridged[0] ?? plain
+  const note = rhs === plain ? 'Reported ending cash equals balance sheet cash. No restricted-cash bridge is needed.'
+    : 'Adds the filing\'s restricted-cash facts to cash and cash equivalents.'
+  const check = compare('cash', label, lhs, rhs, note, 'CASH_BRIDGE_VARIANCE')
+  if (check.code !== 'CASH_BRIDGE_VARIANCE') return check
+  if (rhs === plain) {
+    return { ...check, status: 'REVIEW', code: 'RESTRICTED_CASH_BRIDGE_MISSING',
+      note: 'Ending cash differs from balance sheet cash and the filing tags no supported restricted-cash fact to explain the gap.' }
+  }
+  return { ...check, status: 'REVIEW', code: 'RESTRICTED_CASH_BRIDGE_INCOMPLETE',
+    note: 'The restricted-cash facts in SEC Company Facts do not close the gap. The filer may report restricted cash under tags or line items this engine does not read.' }
 }
 
 export function netIncomeCheck(company: Company, filing: Filing): Check {
@@ -110,5 +120,10 @@ export function netIncomeCheck(company: Company, filing: Filing): Check {
   const note = lhs && rhs
     ? 'Matches the net income rows in the two SEC statement reports for the same fiscal duration.'
     : 'Separate SEC statement rows are required. The Company Facts API can consolidate identical values across statements.'
-  return compare('net-income', 'Net income across statements', lhs, rhs, note, 'NET_INCOME_VARIANCE')
+  const check = compare('net-income', 'Net income across statements', lhs, rhs, note, 'NET_INCOME_VARIANCE')
+  const lhsConcept = lhs?.sources[0].concept
+  const rhsConcept = rhs?.sources[0].concept
+  if (check.status !== 'DRIFT' || lhsConcept === rhsConcept) return check
+  return { ...check, status: 'REVIEW', code: 'NET_INCOME_CONCEPT_MISMATCH',
+    note: `The cash flow statement starts from ${rhsConcept} but the income statement has no ${rhsConcept} row. The gap is usually noncontrolling interest.` }
 }

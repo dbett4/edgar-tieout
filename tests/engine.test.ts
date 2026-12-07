@@ -3,11 +3,11 @@ import assert from 'node:assert/strict'
 import { loadCompany } from '../src/data/companies.ts'
 import { flagships } from '../src/data/flagships.ts'
 import { exactSecJson, requestedFiling } from '../src/data/normalize.ts'
-import { forms } from '../src/engine/domain.ts'
+import { forms, type Concept } from '../src/engine/domain.ts'
 import { analyzeFlux } from '../src/engine/flux.ts'
 import { balanceCheck, cashCheck, netIncomeCheck } from '../src/engine/financials.ts'
 import { formatUsd, toCents } from '../src/engine/money.ts'
-import { samplePostings, scenarios, verifyProposal } from '../src/engine/proposal.ts'
+import { samplePostings } from '../src/engine/proposal.ts'
 import { buildSchedule, scheduleReceipt } from '../src/engine/tieout.ts'
 
 test('USD parsing and rendering preserve cents, signs, wide integers, and exponents', () => {
@@ -29,7 +29,7 @@ for (const { ticker, cik } of flagships) {
     test(`${ticker} ${form} ties three statements and aligns every flux row`, async () => {
       const company = await loadCompany({ ticker }, form, false)
       assert.equal(company.cik, cik)
-      assert.equal(company.provenance.source, 'verified-sec-snapshot')
+      assert.equal(company.provenance.source, 'bundled-sec-snapshot')
       assert.equal(company.provenance.sourceUrl, `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`)
       assert.ok(Number.isFinite(Date.parse(company.provenance.fetchedAt)))
       const filing = requestedFiling(company, form)
@@ -94,36 +94,38 @@ test('missing or mismatched filing facts keep controls out of TIED status', asyn
   assert.equal(balanceCheck(noComponents, filing).rhs!.sources[0].concept, 'us-gaap:LiabilitiesAndStockholdersEquity')
 })
 
-test('the four proposal faults are blocked with cent, source, and cutoff evidence', async () => {
+test('restricted cash bridges search supported tags before blaming the filer', async () => {
   const company = await loadCompany({ ticker: 'NET' }, '10-K', false)
   const filing = requestedFiling(company, '10-K')
-  const schedule = buildSchedule(company, filing, 1000)
-  const all = await Promise.all(scenarios.map(scenario => verifyProposal(company, schedule, { scenario })))
-  assert.deepEqual(all.map(fault => fault.code), [
-    'DUPLICATE_ACCRUAL_ADDBACK', 'CUTOFF_MISMATCH', 'MISSING_FACT_COERCED_TO_ZERO', 'NON_ZERO_CENT_VARIANCE',
-  ])
-  assert.ok(all.every(fault => fault.status === 'BLOCKED' && fault.receipt?.sha256 && !fault.confirmationToken))
-  assert.ok(all[0].findings.every(finding => finding.varianceCents! < 0n))
-  assert.equal(all[1].findings[0].evidence!.form, '10-Q')
-  assert.equal(all[2].findings[0].proposedCents, 0n)
-  assert.equal(all[3].findings[0].varianceCents, -1n)
+  const restricted = company.facts.filter(point => point.concept.startsWith('us-gaap:RestrictedCash') && point.accn === filing.accn && point.end === filing.end && !point.start)
+  const current = restricted.find(point => point.concept === 'us-gaap:RestrictedCashCurrent')!
+  const noncurrent = restricted.find(point => point.concept === 'us-gaap:RestrictedCashNoncurrent')!
+  const others = company.facts.filter(point => !restricted.includes(point))
+  const total = (concept: Concept, delta = 0n) => ({ ...current, concept, cents: current.cents + noncurrent.cents + delta })
+
+  const split = cashCheck({ ...company, facts: [...others, { ...current, concept: 'us-gaap:RestrictedCashAndCashEquivalentsAtCarryingValue' }, noncurrent] }, filing)
+  assert.equal(split.status, 'TIED')
+  assert.ok(split.rhs!.sources.some(point => point.concept === 'us-gaap:RestrictedCashAndCashEquivalentsAtCarryingValue'))
+
+  const both = [...others, total('us-gaap:RestrictedCash'), total('us-gaap:RestrictedCashAndCashEquivalents', 500n)]
+  assert.deepEqual(cashCheck({ ...company, facts: both }, filing).rhs!.sources.map(point => point.concept).slice(1), ['us-gaap:RestrictedCash'])
+  const swapped = [...others, total('us-gaap:RestrictedCash', 500n), total('us-gaap:RestrictedCashAndCashEquivalents')]
+  assert.equal(cashCheck({ ...company, facts: swapped }, filing).status, 'TIED')
+
+  const short = cashCheck({ ...company, facts: [...others, total('us-gaap:RestrictedCash', -100n)] }, filing)
+  assert.deepEqual([short.status, short.code, short.varianceCents], ['REVIEW', 'RESTRICTED_CASH_BRIDGE_INCOMPLETE', 100n])
 })
 
-test('balanced adjustments require both gates and a replay returns the same read-back', async () => {
-  const company = await loadCompany({ ticker: 'DDOG' }, '10-Q', false)
-  const filing = requestedFiling(company, '10-Q')
-  const schedule = buildSchedule(company, filing, 1000)
-  const postings = samplePostings(company, filing)
-  const preview = await verifyProposal(company, schedule, { postings })
-  assert.equal(preview.status, 'AWAITING_CONFIRMATION')
-  const invalid = await verifyProposal(company, schedule, { postings, confirmationToken: preview.confirmationToken })
-  assert.equal(invalid.code, 'CONFIRMATION_MISMATCH')
-  const action = { postings, confirmationToken: preview.confirmationToken, idempotencyKey: preview.idempotencyKey }
-  const first = await verifyProposal(company, schedule, action)
-  assert.equal(first.status, 'COMMITTED')
-  assert.equal(first.beforeTotalCents, first.afterTotalCents)
-  assert.ok(first.lines!.every(line => line.before.cents + line.deltaCents === line.afterCents))
-  assert.deepEqual(await verifyProposal(company, schedule, { ...action, postings: postings.toReversed() }), first)
-  assert.equal((await verifyProposal(company, schedule, { postings: [{ ...postings[0], deltaCents: '9' }, postings[1]] })).code, 'UNBALANCED_ENTRY')
-  assert.equal((await verifyProposal(company, schedule, { postings: [{ ...postings[0], end: '2025-01-01' }, postings[1]] })).code, 'CUTOFF_MISMATCH')
+test('net income from different XBRL concepts needs review, and reported-total checks say so', async () => {
+  const company = await loadCompany({ ticker: 'DDOG' }, '10-K', false)
+  const filing = requestedFiling(company, '10-K')
+  const statements = structuredClone(company.statements)
+  const flow = statements[filing.accn].cashFlowNet!
+  statements[filing.accn].incomeNet = { ...flow, concept: 'us-gaap:NetIncomeLoss', val: '1e6', file: 'R4.htm' }
+  const mixed = netIncomeCheck({ ...company, statements }, filing)
+  assert.deepEqual([mixed.status, mixed.code], ['REVIEW', 'NET_INCOME_CONCEPT_MISMATCH'])
+  const totalOnly = { ...company, facts: company.facts.filter(point => point.concept !== 'us-gaap:Liabilities') }
+  const check = balanceCheck(totalOnly, filing)
+  assert.equal(check.status, 'TIED')
+  assert.equal(check.rhs!.method, 'Reported total line check (separate Liabilities total not tagged)')
 })

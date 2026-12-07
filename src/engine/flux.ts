@@ -1,7 +1,8 @@
 import { assets, cash, netIncome, operatingCash, revenues, totalEquity } from './concepts.ts'
 import type { Company, Figure, Filing, FluxComparison, FluxRow } from './domain.ts'
 import { absolute } from './money.ts'
-import { durationDays, fact, figure, nextDay } from './financials.ts'
+import { fact, figure } from './financials.ts'
+import { durationDays, isQuarter, isYear, nextDay } from './periods.ts'
 
 const metrics = [
   ['Revenue', revenues, true], ['Operating income', ['OperatingIncomeLoss'], true],
@@ -16,8 +17,7 @@ function ytdAsQuarter(company: Company, filing: Filing, aliases: readonly string
   const bottom = fact(company, prior, aliases, 'ytd')
   if (!top?.start || !bottom?.start || top.start !== bottom.start || top.concept !== bottom.concept) return
   const start = nextDay(prior.end)
-  const days = durationDays(start, filing.end)
-  if (days < 75 || days > 106) return
+  if (!isQuarter(durationDays(start, filing.end))) return
   return {
     label: 'Derived quarter', start, end: top.end, cents: top.cents - bottom.cents, sources: [top, bottom],
     method: filing.form === '10-K' ? 'Full year less first nine months.' : 'Current year to date less prior quarter year to date.',
@@ -42,22 +42,21 @@ function metricFigure(
 
 function fiscalMatch(current: Filing, prior: Filing, basis: FluxComparison['basis']): boolean {
   const gap = durationDays(prior.end, current.end) - 1
-  if (basis === 'YoY') return current.form === '10-K' && prior.form === '10-K' && gap >= 350 && gap <= 380
+  if (basis === 'YoY') return current.form === '10-K' && prior.form === '10-K' && isYear(gap)
   if (basis === 'YoY quarter') return current.form === '10-Q' && prior.form === '10-Q'
-    && current.fp !== undefined && current.fp === prior.fp && gap >= 350 && gap <= 380
+    && current.fp !== undefined && current.fp === prior.fp && isYear(gap)
   const expected = current.fp === 'Q1' ? prior.form === '10-K'
     : current.fp === 'Q2' ? prior.form === '10-Q' && prior.fp === 'Q1'
       : current.fp === 'Q3' ? prior.form === '10-Q' && prior.fp === 'Q2' : false
-  return current.form === '10-Q' && expected && gap >= 75 && gap <= 106
+  return current.form === '10-Q' && expected && isQuarter(gap)
 }
 
 function cutoffAligned(current: Figure, prior: Figure, basis: FluxComparison['basis']): boolean {
   if (!current.start || !prior.start) return !current.start && !prior.start
   const currentDays = durationDays(current.start, current.end)
   const priorDays = durationDays(prior.start, prior.end)
-  if (basis === 'YoY') return currentDays >= 350 && currentDays <= 380 && priorDays >= 350 && priorDays <= 380
-  const validQuarters = currentDays >= 75 && currentDays <= 106 && priorDays >= 75 && priorDays <= 106
-  return validQuarters && (basis === 'QoQ' ? current.start === nextDay(prior.end) : Math.abs(currentDays - priorDays) <= 8)
+  if (basis === 'YoY') return isYear(currentDays) && isYear(priorDays)
+  return isQuarter(currentDays) && isQuarter(priorDays) && (basis === 'QoQ' ? current.start === nextDay(prior.end) : Math.abs(currentDays - priorDays) <= 8)
 }
 
 function compareMetric(
