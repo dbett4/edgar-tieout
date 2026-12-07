@@ -9,7 +9,8 @@ export const secHeaders = {
 }
 
 export async function secText(url: string): Promise<string> {
-  const response = await fetch(url, { headers: secHeaders, signal: AbortSignal.timeout(4500), redirect: 'error' })
+  const response = await fetch(url, { headers: secHeaders, signal: AbortSignal.timeout(9000), redirect: 'manual' })
+  if (response.status >= 300 && response.status < 400) throw new Error(`SEC returned unexpected redirect HTTP ${response.status}.`)
   if (!response.ok) throw new Error(`SEC returned HTTP ${response.status}.`)
   return response.text()
 }
